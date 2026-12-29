@@ -1,0 +1,178 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/socket",
+  "moonbitlang/core/env",
+  "moonbitlang/core/string",
+}
+----
+
+///|
+const DEFAULT_PORT : UInt16 = 3001
+
+///|
+fn parse_port(raw : String) -> UInt16 raise {
+  let trimmed = raw.trim()
+  if trimmed.is_empty() {
+    return DEFAULT_PORT
+  }
+  let port = @string.parse_int(trimmed, radix=10)
+  if port < 0 || port > 65535 {
+    fail("Invalid PORT value: \{raw}")
+  }
+  port.to_uint16()
+}
+
+///|
+fn resolve_port() -> UInt16 raise {
+  match @env.get_env_var("PORT") {
+    Some(raw) => parse_port(raw)
+    None => DEFAULT_PORT
+  }
+}
+
+///|
+fn request_pathname(raw_path : String) -> StringView {
+  let without_query = match raw_path.find("?") {
+    Some(i) => raw_path[:i]
+    None => raw_path[:]
+  }
+  match without_query.find("#") {
+    Some(i) => without_query[:i]
+    None => without_query
+  }
+}
+
+///|
+async fn read_built_example_js() -> Bytes? {
+  let candidates = [
+    "_build/js/release/build/example/example.js", "target/js/release/build/example/example.js",
+  ]
+  for path in candidates {
+    let content : Bytes? = Some(@fs.read_binary(path)) catch { _ => None }
+    if content is Some(_) {
+      return content
+    }
+  }
+  None
+}
+
+///|
+async fn send_bytes(
+  conn : @http.ServerConnection,
+  meth : @http.RequestMethod,
+  code : Int32,
+  reason : String,
+  content_type : String,
+  body : Bytes,
+) -> Unit {
+  conn.send_response(code, reason, extra_headers={
+    "Content-Type": content_type,
+    "Content-Length": body.length().to_string(),
+  })
+  if meth != Head && !body.is_empty() {
+    conn.write(body)
+  }
+  conn.end_response()
+}
+
+///|
+async fn handle_request(
+  request : @http.RequestHeader,
+  conn : @http.ServerConnection,
+) -> Unit {
+  if request.meth is Options {
+    conn.send_response(200, "OK")
+    conn.end_response()
+    return
+  }
+  let pathname = request_pathname(request.path)
+  if pathname == "/main.js" {
+    match read_built_example_js() {
+      Some(data) =>
+        send_bytes(
+          conn,
+          request.meth,
+          200,
+          "OK",
+          "application/javascript",
+          data,
+        )
+      None =>
+        send_bytes(
+          conn,
+          request.meth,
+          404,
+          "Not Found",
+          "text/plain",
+          b"File not found",
+        )
+    }
+  } else {
+    let html : Bytes? = Some(@fs.read_binary("index.html")) catch { _ => None }
+    match html {
+      Some(data) => {
+        send_bytes(
+          conn,
+          request.meth,
+          200,
+          "OK",
+          "text/html; charset=utf-8",
+          data,
+        )
+        println("\{request.meth} \{pathname}")
+      }
+      None =>
+        send_bytes(
+          conn,
+          request.meth,
+          404,
+          "Not Found",
+          "text/plain; charset=utf-8",
+          b"File not found",
+        )
+    }
+  }
+}
+
+///|
+async fn bind_server(port : UInt16, headers : @http.Headers) -> @http.Server {
+  @http.Server(
+    @socket.Addr::parse("[::]:\{port}"),
+    dual_stack=true,
+    reuse_addr=true,
+    headers~,
+  ) catch {
+    _ =>
+      @http.Server(
+        @socket.Addr::parse("0.0.0.0:\{port}"),
+        reuse_addr=true,
+        headers~,
+      )
+  }
+}
+
+///|
+fn main {
+  let port = resolve_port()
+  let cors_headers : @http.Headers = {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, HEAD, POST, PUT, DELETE, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type",
+  }
+  let server = bind_server(port, cors_headers)
+  let actual_port = server.local_addr().port
+  println("Server is listening on http://localhost:\{actual_port}")
+  server.run_forever(handle_request)
+}
+
+///|
+test "parse_port and request_pathname" {
+  assert_eq(parse_port(""), 3001)
+  assert_eq(parse_port("  8080 "), 8080)
+  assert_eq(parse_port("0"), 0)
+  assert_eq(request_pathname("/main.js"), "/main.js")
+  assert_eq(request_pathname("/main.js?v=1"), "/main.js")
+  assert_eq(request_pathname("/docs/button?tab=api#top"), "/docs/button")
+}

@@ -1,0 +1,15 @@
+----
+import {
+  "moonbitlang/core/async/process",
+}
+----
+
+///|
+fn main {
+  let _ = @process.run("moon", ["build", "--target", "js"], accepted_exit_code=code => {
+    code == 0
+  })
+  let _ = @process.run("moon", ["run", "server.mbtx"], accepted_exit_code=code => {
+    code == 0
+  })
+}
